@@ -1,7 +1,7 @@
 // @name VIP Rent
 // @author @твой_ник
-// @version 1.0.2
-// @description Автоматическая аренда VIP-приваток: выдача ссылки, таймеры, продление, напоминания, статистика.
+// @version 1.1
+// @description Автоматическая аренда VIP-приваток: вход в Roblox по куке, автопоиск приваток, игры по ID, автодобавление лотов, выдача ссылки, таймеры, продление, напоминания, статистика.
 // @banner https://raw.githubusercontent.com/kaykayden229-ui/funpaytools-viprent/refs/heads/main/catalog/plugins_assets/viprent_banner.png
 
 (function () {
@@ -377,6 +377,17 @@
             pricePerHour: Math.max(0, num(s.pricePerHour)),
             note: String(s.note || ""),
             enabled: s.enabled !== false,
+            gameId: String(s.gameId || "").replace(/\D/g, ""),   // игра Roblox (place ID), если сервер найден автоматически
+            vipId: String(s.vipId || "").replace(/\D/g, ""),     // ID приватки в Roblox
+            auto: !!s.auto,
+        };
+    }
+    function normGame(g) {
+        if (!g || typeof g !== "object" || !/^\d+$/.test(String(g.id || ""))) return null;
+        return {
+            id: String(g.id), universeId: String(g.universeId || "").replace(/\D/g, ""), name: String(g.name || "Игра " + g.id).slice(0, 60),
+            lotMatch: String(g.lotMatch || "").trim(), lotId: String(g.lotId || "").replace(/\D/g, ""),
+            unit: UNITS[g.unit] ? g.unit : "hour", perUnit: num(g.perUnit) > 0 ? num(g.perUnit) : 1,
         };
     }
     function normCfg(c) {
@@ -395,6 +406,18 @@
             rules: typeof c.rules === "string" ? c.rules : DEF_RULES,
             blacklist: Array.isArray(c.blacklist) ? c.blacklist.map(function (x) { return String(x).trim(); }).filter(Boolean) : [],
             tpl: {}, servers: [],
+            roblox: {
+                cookie: c.roblox && typeof c.roblox.cookie === "string" ? c.roblox.cookie : "",
+                id: String((c.roblox && c.roblox.id) || ""), name: String((c.roblox && c.roblox.name) || ""),
+            },
+            games: (Array.isArray(c.games) ? c.games : []).map(normGame).filter(Boolean),
+            autoScan: c.autoScan !== false,
+            scanMin: clamp(int(c.scanMin, 30), 5, 1440),
+            autoLot: !!c.autoLot,
+            lotTpl: String(c.lotTpl || "").replace(/\D/g, ""),
+            lotTitle: typeof c.lotTitle === "string" && c.lotTitle ? c.lotTitle : "🔥 VIP сервер {game} | Аренда по часам | Мгновенная выдача",
+            lotTitleEn: typeof c.lotTitleEn === "string" && c.lotTitleEn ? c.lotTitleEn : "🔥 VIP server {game} | Hourly rent | Instant delivery",
+            lotPrice: Math.max(0, num(c.lotPrice)),
         };
         for (var k in DEF_TPL) out.tpl[k] = c.tpl && typeof c.tpl[k] === "string" ? c.tpl[k] : DEF_TPL[k];
         var ids = {};
@@ -812,8 +835,209 @@
         queueMsg(m.chatId, reply);
     }
 
+
+    // ---------------------------------------------------------------- Roblox: вход по куке, игры по ID, поиск своих приваток
+    // Кука хранится только в хранилище плагина и уходит только на *.roblox.com.
+    // На Android приложение не пропускает свой заголовок Cookie к сторонним сайтам, поэтому вход работает только на компьютере.
+    var UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+    var scanState = { last: 0, text: "", busy: false };
+    function cleanCookie(c) { return String(c || "").trim().replace(/^\.ROBLOSECURITY=/i, "").replace(/;.*$/, "").trim(); }
+    function rbxHeaders(auth, extra) {
+        var h = { "User-Agent": UA, "Accept": "application/json" };
+        if (auth && C.roblox.cookie) h.Cookie = ".ROBLOSECURITY=" + C.roblox.cookie;
+        for (var k in (extra || {})) h[k] = extra[k];
+        return h;
+    }
+    function rbxGet(url, auth) { return http("GET", url, null, rbxHeaders(auth)); }
+    function rbxErr(r) {
+        if (r.code === 401) return "Roblox не принял куку (вход устарел или кука неверная)" + (DESKTOP ? "" : ". На Android приложение не передаёт куки сторонним сайтам — войдите через FunPay Tools для компьютера");
+        if (r.code === 429) return "Roblox просит подождать (слишком много запросов)";
+        return r.code ? "Roblox ответил " + r.code : "нет связи с Roblox" + (r.error ? " (" + r.error + ")" : "");
+    }
+    function robloxWho(cookie) {
+        var r = http("GET", "https://users.roblox.com/v1/users/authenticated", null,
+            { "User-Agent": UA, "Accept": "application/json", "Cookie": ".ROBLOSECURITY=" + cleanCookie(cookie) });
+        if (r.code === 200 && r.json && r.json.id) return { id: String(r.json.id), name: String(r.json.name || r.json.displayName || "") };
+        return { error: rbxErr(r) };
+    }
+    // ID игры: число из ссылки roblox.com/games/123456/... (place ID). Принимаем и саму ссылку.
+    function parsePlaceId(v) {
+        var s = String(v || "").trim(), m = /games\/(\d+)/.exec(s) || /placeId=(\d+)/i.exec(s);
+        if (m) return m[1];
+        return /^\d+$/.test(s) ? s : "";
+    }
+    function gameInfo(placeId) {
+        var u = rbxGet("https://apis.roblox.com/universes/v1/places/" + placeId + "/universe", false);
+        var uni = u.json && u.json.universeId;
+        if (!uni) return { error: u.code === 200 || u.code === 404 ? "игра с таким ID не найдена" : rbxErr(u) };
+        var g = rbxGet("https://games.roblox.com/v1/games?universeIds=" + uni, false);
+        var d = g.json && g.json.data && g.json.data[0];
+        return { placeId: String(placeId), universeId: String(uni), name: String((d && d.name) || ("Игра " + placeId)) };
+    }
+    function gameById(id) { for (var i = 0; i < C.games.length; i++) if (C.games[i].id === String(id)) return C.games[i]; return null; }
+    function gameOfServer(s) {
+        for (var i = 0; i < C.games.length; i++) {
+            var g = C.games[i];
+            if ((s.placeId && s.placeId === g.id) || (s.universeId && g.universeId && s.universeId === g.universeId)) return g;
+        }
+        return null;
+    }
+    function vipInfo(id) {
+        var r = rbxGet("https://games.roblox.com/v1/vip-servers/" + id, true);
+        return r.code === 200 && r.json ? r.json : null;
+    }
+    function linkOf(info) {
+        if (!info) return "";
+        if (typeof info.link === "string" && /^http/.test(info.link)) return info.link;
+        if (info.link && typeof info.link === "object") {
+            var keys = ["shareLink", "url", "href"];
+            for (var i = 0; i < keys.length; i++) if (typeof info.link[keys[i]] === "string") return info.link[keys[i]];
+        }
+        var code = info.joinCode || info.linkCode;
+        return code ? "https://www.roblox.com/share?code=" + code + "&type=Server" : "";
+    }
+    // Все свои приватные серверы: сначала общий список «мои приватки», если он недоступен — по каждой игре отдельно.
+    function myPrivateServers() {
+        var out = [], cursor = "", r;
+        for (var page = 0; page < 10; page++) {
+            r = rbxGet("https://games.roblox.com/v1/private-servers/my-private-servers?privateServersTab=MyPrivateServers&itemsPerPage=100" +
+                (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""), true);
+            if (r.code !== 200 || !r.json) break;
+            (r.json.data || []).forEach(function (s) {
+                var id = s.privateServerId || s.vipServerId || s.id;
+                if (!id) return;
+                out.push({ id: String(id), name: String(s.name || ""), placeId: String(s.placeId || (s.place && s.place.id) || ""),
+                    universeId: String(s.universeId || ""), active: s.active !== false });
+            });
+            cursor = r.json.nextPageCursor;
+            if (!cursor) break;
+        }
+        if (r && r.code === 401) return { error: rbxErr(r) };
+        if (out.length) return { list: out };
+        // запасной путь: приватки каждой игры, где владелец — вы
+        var err = "";
+        C.games.forEach(function (g) {
+            var cur = "";
+            for (var p = 0; p < 5; p++) {
+                var q = rbxGet("https://games.roblox.com/v1/games/" + g.id + "/private-servers?limit=100" + (cur ? "&cursor=" + encodeURIComponent(cur) : ""), true);
+                if (q.code !== 200 || !q.json) { err = rbxErr(q); break; }
+                (q.json.data || []).forEach(function (s) {
+                    var owner = s.owner && String(s.owner.id || "");
+                    if (owner && owner !== C.roblox.id) return;
+                    if (s.vipServerId) out.push({ id: String(s.vipServerId), name: String(s.name || ""), placeId: g.id, universeId: g.universeId, active: true });
+                });
+                cur = q.json.nextPageCursor;
+                if (!cur) break;
+            }
+        });
+        return out.length || !err ? { list: out } : { error: err };
+    }
+    // Поиск приваток: новые серверы добавляются сами, выключенные в Roblox — выключаются у нас.
+    function scanServers() {
+        if (!C.roblox.cookie) return { error: "сначала войдите в Roblox по куке" };
+        if (!C.games.length) return { error: "добавьте хотя бы одну игру по ID" };
+        var res = myPrivateServers();
+        if (res.error) return res;
+        var added = 0, changed = 0, nolink = 0, newGames = {};
+        res.list.forEach(function (ps) {
+            var g = gameOfServer(ps);
+            if (!g) return;                       // приватка от игры, которую вы не добавили
+            var s = C.servers.filter(function (x) { return x.vipId === ps.id; })[0];
+            if (s) {
+                if (s.auto && s.enabled !== ps.active && !rentalOf(s.id)) { s.enabled = ps.active; changed++; }
+                return;
+            }
+            if (!ps.active) return;
+            var link = linkOf(vipInfo(ps.id));
+            if (!link) { nolink++; log("у приватки " + ps.id + " нет ссылки: создайте ссылку в настройках сервера на roblox.com"); return; }
+            var n = C.servers.filter(function (x) { return x.gameId === g.id; }).length + 1;
+            C.servers.push(normServer({
+                id: newId(), name: (g.name + " #" + n + (ps.name ? " · " + ps.name : "")).slice(0, 60), link: link,
+                lotMatch: g.lotId || g.lotMatch, lotId: g.lotId, unit: g.unit, perUnit: g.perUnit, fixedMin: 0,
+                gameId: g.id, vipId: ps.id, auto: true, enabled: true,
+            }));
+            newGames[g.id] = 1;
+            added++;
+        });
+        if (added || changed) saveCfg();
+        // автодобавление лота для игр, у которых его ещё нет
+        var lotsMade = 0;
+        if (C.autoLot) Object.keys(newGames).forEach(function (gid) {
+            var g = gameById(gid);
+            if (g && !g.lotId && C.lotTpl) { var lr = createLot(g); if (lr.ok) lotsMade++; }
+        });
+        if (added || changed) { processQueue(); syncLots(); }
+        var text = "найдено приваток: " + res.list.length + ", добавлено: " + added + (changed ? ", обновлено: " + changed : "") +
+            (nolink ? ", без ссылки: " + nolink : "") + (lotsMade ? ", создано лотов: " + lotsMade : "");
+        if (added) sellerNotify("🔎 VIP Rent: новые приватки", text);
+        return { ok: true, text: text };
+    }
+    function runScan(manual) {
+        if (scanState.busy) return;
+        scanState.busy = true;
+        try {
+            var r = scanServers();
+            scanState.last = now();
+            scanState.text = r.error ? "Ошибка: " + r.error : r.text;
+            log("поиск приваток: " + scanState.text);
+            if (manual) toast(r.error ? r.error : "Готово: " + r.text);
+        } catch (e) {
+            scanState.text = "Ошибка: " + e;
+        } finally { scanState.busy = false; }
+    }
+
+    // ---------------------------------------------------------------- автодобавление лотов: копия лота-образца под каждую игру
+    function myLots() { try { var l = fpt.lots.getMy(); return Array.isArray(l) ? l : []; } catch (e) { return []; } }
+    function lotIdOf(l) { return String((l && (l.id || l.offerId || l.lotId)) || ""); }
+    function createLot(g) {
+        var tpl = String(C.lotTpl || "").replace(/\D/g, "");
+        if (!tpl) return { error: "укажите ID лота-образца" };
+        var before = myLots(), known = {};
+        before.forEach(function (l) { known[lotIdOf(l)] = 1; });
+        var src = before.filter(function (l) { return lotIdOf(l) === tpl; })[0];
+        var node = String((src && (src.node || src.nodeId)) || "");
+        if (!node) return { error: "лот-образец " + tpl + " не найден среди ваших лотов" };
+        var res = null;
+        try { res = fpt.lots.copy(tpl, node); } catch (e) { return { error: "копирование не удалось: " + e }; }
+        if (res === false || res === null) return { error: "FunPay не скопировал лот" + lastErr() };
+        var nid = res && typeof res === "object" ? lotIdOf(res) : "";
+        if (!nid) {
+            var fresh = myLots().map(lotIdOf).filter(function (id) { return id && !known[id]; });
+            fresh.sort(function (a, b) { return Number(b) - Number(a); });
+            nid = fresh[0] || "";
+        }
+        if (!nid) return { error: "лот скопирован, но не удалось найти его номер — привяжите вручную" };
+        var vars0 = { game: g.name };
+        var titled = false;
+        if (typeof fpt.lots.save === "function") {
+            var fields = { "fields[summary][ru]": fill(C.lotTitle, vars0), "fields[summary][en]": fill(C.lotTitleEn, vars0), "active": true };
+            if (C.lotPrice > 0) fields.price = String(C.lotPrice);
+            try { titled = fpt.lots.save(nid, fields) !== false; } catch (e) { titled = false; }
+        } else if (C.lotPrice > 0) {
+            try { fpt.lots.changePrice(nid, String(C.lotPrice)); } catch (e) {}
+        }
+        g.lotId = nid;
+        applyGameBinding(g);
+        saveCfg();
+        try { lotTitles(nid, true); } catch (e) {}
+        lotState = {};
+        syncLots();
+        sellerNotify("🆕 Лот создан", g.name + " → лот " + nid + (titled ? "" : " (название не изменено: поменяйте его вручную, иначе лот совпадёт с образцом)"));
+        return { ok: true, id: nid, titled: titled };
+    }
+    // привязку игры (лот) получают все её автоматически найденные серверы
+    function applyGameBinding(g) {
+        C.servers.forEach(function (s) {
+            if (s.gameId !== g.id) return;
+            s.lotId = g.lotId;
+            s.lotMatch = g.lotId || g.lotMatch;
+            s.unit = g.unit;
+            s.perUnit = g.perUnit;
+        });
+    }
+
     // ---------------------------------------------------------------- таймер
-    var busy = false, lastQueueCheck = 0, lastLotSync = 0;
+    var busy = false, lastQueueCheck = 0, lastLotSync = 0, bootAt = now();
     function checkRentals(t) {
         R.slice().forEach(function (r) {
             var left = r.end - t;
@@ -833,6 +1057,8 @@
             runLater(t);
             checkRentals(t);   // работает и при выключенном плагине: начатые аренды должны закончиться вовремя
             if (C.enabled && Q.length && t - lastQueueCheck >= 10) { lastQueueCheck = t; processQueue(); }
+            // автопоиск приваток (первый — через минуту после запуска)
+            if (C.autoScan && C.roblox.cookie && C.games.length && t - (scanState.last || bootAt - C.scanMin * 60 + 60) >= C.scanMin * 60) runScan(false);
             if (t - lastLotSync >= 60) { lastLotSync = t; syncLots(); }
             flushOut();
         } catch (e) {
@@ -862,7 +1088,7 @@
 
     // ---------------------------------------------------------------- экран настроек
     var tab = "rent", view = "main", editId = null, formUnit = "hour";
-    var TABS = [["rent", "Аренды"], ["srv", "Серверы"], ["tpl", "Шаблоны"], ["set", "Настройки"], ["stat", "Статистика"]];
+    var TABS = [["rent", "Аренды"], ["srv", "Серверы"], ["rbx", "Roblox"], ["tpl", "Шаблоны"], ["set", "Настройки"], ["stat", "Статистика"]];
     function refresh() { try { if (tab === "rent" && view === "main") render(); } catch (e) {} }
     function safe(fn) {
         return function () {
@@ -894,9 +1120,11 @@
     function renderInner() {
         var kids = [H("VIP Rent")];
         if (view === "edit") return renderEdit(kids);
+        if (view === "game") return renderGameEdit(kids);
         kids = kids.concat(tabs(TABS, tab, "window.vrTab"));
         if (tab === "rent") renderRent(kids);
         else if (tab === "srv") renderServers(kids);
+        else if (tab === "rbx") renderRoblox(kids);
         else if (tab === "tpl") renderTpl(kids);
         else if (tab === "set") renderSettings(kids);
         else renderStats(kids);
@@ -942,7 +1170,7 @@
             kids.push(Card(
                 T(s.name + " · " + st, { bold: true }),
                 hint("Лот: " + (s.lotMatch || "—") + (s.lotId ? " · ID " + s.lotId : "") + " · " + serverRule(s) + (s.pricePerHour ? " · " + s.pricePerHour + " ₽/ч" : "")),
-                hint("Ссылка: " + s.link.slice(0, 70) + (s.note ? " · " + s.note.slice(0, 60) : "")),
+                hint((s.auto ? "Найден автоматически · " : "") + "Ссылка: " + s.link.slice(0, 70) + (s.note ? " · " + s.note.slice(0, 60) : "")),
                 Row(Btn("Изменить", "window.vrEdit('" + s.id + "')", true), Btn("Копия", "window.vrDup('" + s.id + "')", true)),
                 Row(Btn(s.enabled ? "Выключить" : "Включить", "window.vrSrvToggle('" + s.id + "')", true), Btn("Удалить", "window.vrSrvDel('" + s.id + "')", true))
             ));
@@ -1042,6 +1270,174 @@
         });
         kids.push(Row(Btn("Очистить историю", "window.vrClearHist()", true), Btn("Сбросить статистику", "window.vrResetStats()", true)));
     }
+
+
+    function renderRoblox(kids) {
+        if (!DESKTOP) kids.push(T("На Android приложение не передаёт куки сторонним сайтам, поэтому вход в Roblox и поиск приваток работают только в FunPay Tools для компьютера. Игры и лоты можно настраивать и здесь.", { color: "#D9534F" }));
+        if (C.roblox.cookie) {
+            kids.push(Card(
+                T("Roblox: вход выполнен" + (C.roblox.name ? " — " + C.roblox.name : "") + (C.roblox.id ? " (ID " + C.roblox.id + ")" : ""), { bold: true }),
+                hint("Кука хранится только в этом плагине и отправляется только на roblox.com. В экспорт она не попадает."),
+                Row(Btn("Проверить вход", "window.vrRbxCheck()", true, "Проверяю..."), Btn("Выйти", "window.vrRbxLogout()", true))
+            ));
+        } else {
+            kids.push(Card(
+                T("Вход в Roblox по куке", { bold: true }),
+                hint("Скопируйте значение куки .ROBLOSECURITY своего аккаунта (браузер → инструменты разработчика → Cookies → roblox.com). Никому её не передавайте."),
+                In(".ROBLOSECURITY", "rb_cookie", ""),
+                Btn("Войти", "window.vrRbxLogin()", false, "Вхожу...")
+            ));
+        }
+        kids.push(Card(
+            T("Поиск приваток", { bold: true }),
+            Sw("Искать новые приватки автоматически", "rb_auto", C.autoScan, "window.vrRbxAuto()"),
+            In("Как часто искать, минут (5–1440)", "rb_every", C.scanMin),
+            Row(Btn("Сохранить", "window.vrRbxAuto()", true), Btn("Найти приватки сейчас", "window.vrRbxScan()", false, "Ищу...")),
+            hint(scanState.last ? "Последний поиск " + when(scanState.last).slice(11) + ": " + scanState.text : "Поиск ещё не запускался. Найденные приватки появятся во вкладке «Серверы».")
+        ));
+        kids.push({ type: "Divider" });
+        kids.push(T("Игры (" + C.games.length + ")", { bold: true }));
+        if (!C.games.length) kids.push(hint("Добавьте игру по ID: число из ссылки roblox.com/games/123456/... Можно вставить и саму ссылку."));
+        C.games.forEach(function (g) {
+            var cnt = C.servers.filter(function (s) { return s.gameId === g.id; }).length;
+            kids.push(Card(
+                T(g.name + " · ID " + g.id, { bold: true }),
+                hint("Приваток: " + cnt + " · лот: " + (g.lotId ? "ID " + g.lotId : (g.lotMatch ? "«" + g.lotMatch + "»" : "не привязан")) + " · " + g.perUnit + " " + UNIT_NAMES[g.unit] + " за 1 шт."),
+                Row(Btn("Привязка", "window.vrGameEdit('" + g.id + "')", true), Btn("Создать лот", "window.vrGameLot('" + g.id + "')", true, "Создаю...")),
+                Btn("Удалить игру", "window.vrGameDel('" + g.id + "')", true)
+            ));
+        });
+        kids.push(In("ID игры или ссылка на неё", "rb_game", gs("rb_game")));
+        kids.push(Btn("Добавить игру", "window.vrGameAdd()", false, "Ищу игру..."));
+        kids.push({ type: "Divider" });
+        kids.push(Card(
+            T("Автодобавление лотов", { bold: true }),
+            hint("Плагин копирует ваш лот-образец (уже выставленный лот с нужной категорией и описанием) и меняет название под игру. {game} — название игры." +
+                (DESKTOP ? "" : " На Android название копии поменять нельзя: сделайте это вручную.")),
+            Sw("Создавать лот, когда у игры появились приватки", "rb_autolot", C.autoLot, ""),
+            In("ID лота-образца", "rb_tpl", C.lotTpl),
+            In("Название лота (рус.)", "rb_title", C.lotTitle),
+            In("Название лота (англ.)", "rb_title_en", C.lotTitleEn),
+            In("Цена, ₽ (0 — как у образца)", "rb_price", C.lotPrice),
+            Btn("Сохранить", "window.vrLotSave()")
+        ));
+    }
+
+    function renderGameEdit(kids) {
+        var g = gameById(editId);
+        if (!g) { view = "main"; return renderInner(); }
+        kids.push(T("Привязка игры: " + g.name, { bold: true }));
+        kids.push(Card(
+            In("ID лота FunPay (лучше всего)", "g_lotid", gs("g_lotid")),
+            In("или текст из названия лота", "g_match", gs("g_match")),
+            In("Сколько даёт 1 шт. заказа", "g_per", gs("g_per")),
+            Btn("Единица: " + UNIT_NAMES[formUnit] + " (нажмите, чтобы сменить)", "window.vrUnit()", true),
+            hint("Привязка применится ко всем найденным приваткам этой игры.")
+        ));
+        kids.push(Row(Btn("Сохранить", "window.vrGameSave()"), Btn("Отмена", "window.vrTab('rbx')", true)));
+        show(kids);
+    }
+
+    window.vrRbxLogin = safe(function () {
+        var c = cleanCookie(gs("rb_cookie"));
+        if (c.length < 50) return toast("Это не похоже на куку .ROBLOSECURITY");
+        var who = robloxWho(c);
+        if (who.error) return toast(who.error);
+        C.roblox = { cookie: c, id: who.id, name: who.name };
+        saveCfg();
+        fpt.ui.setState("rb_cookie", "");
+        toast("Вошли как " + who.name);
+        render();
+    });
+    window.vrRbxCheck = safe(function () {
+        var who = robloxWho(C.roblox.cookie);
+        if (who.error) toast(who.error);
+        else { C.roblox.id = who.id; C.roblox.name = who.name; saveCfg(); toast("Вход в порядке: " + who.name); }
+        render();
+    });
+    window.vrRbxLogout = safe(function () { C.roblox = { cookie: "", id: "", name: "" }; saveCfg(); toast("Кука удалена"); render(); });
+    window.vrRbxAuto = safe(function () {
+        var every = gs("rb_every").trim();
+        if (!/^\d+$/.test(every) || int(every, 0) < 5 || int(every, 0) > 1440) { render(); return toast("Интервал — целое число минут от 5 до 1440"); }
+        C.autoScan = on("rb_auto");
+        C.scanMin = int(every, 30);
+        saveCfg();
+        toast(C.autoScan ? "Автопоиск: раз в " + C.scanMin + " мин" : "Автопоиск выключен");
+    });
+    window.vrRbxScan = safe(function () { runScan(true); render(); });
+    window.vrGameAdd = safe(function () {
+        var pid = parsePlaceId(gs("rb_game"));
+        if (!pid) { render(); return toast("Укажите ID игры числом или ссылку roblox.com/games/..."); }
+        if (gameById(pid)) { render(); return toast("Эта игра уже добавлена"); }
+        var info = gameInfo(pid);
+        if (info.error) { render(); return toast("Игра не добавлена: " + info.error); }
+        C.games.push(normGame({ id: pid, universeId: info.universeId, name: info.name, lotMatch: info.name }));
+        saveCfg();
+        fpt.ui.setState("rb_game", "");
+        toast("Добавлена игра: " + info.name);
+        if (C.roblox.cookie) runScan(false);
+        render();
+    });
+    window.vrGameDel = safe(function (id) {
+        var g = gameById(id);
+        if (!g) return render();
+        var keep = 0;
+        C.servers = C.servers.filter(function (s) {
+            if (s.gameId !== g.id || !s.auto) return true;
+            if (rentalOf(s.id)) { keep++; return true; }
+            return false;
+        });
+        C.games.splice(C.games.indexOf(g), 1);
+        saveCfg();
+        syncLots();
+        toast("Игра удалена" + (keep ? ". Занятых серверов оставлено: " + keep : ""));
+        render();
+    });
+    window.vrGameEdit = safe(function (id) {
+        var g = gameById(id);
+        if (!g) return;
+        editId = g.id;
+        formUnit = g.unit;
+        setStates({ g_lotid: g.lotId, g_match: g.lotMatch, g_per: g.perUnit });
+        view = "game";
+        render();
+    });
+    window.vrGameSave = safe(function () {
+        var g = gameById(editId);
+        if (!g) return window.vrTab("rbx");
+        var lotId = gs("g_lotid").trim(), match = gs("g_match").trim(), per = gs("g_per").trim();
+        if (lotId && !/^\d+$/.test(lotId)) return toast("ID лота — только цифры");
+        if (!lotId && match.length < 3) return toast("Укажите ID лота или текст из названия (от 3 символов)");
+        if (!/^\d+([.,]\d+)?$/.test(per) || num(per) <= 0) return toast("«За 1 шт.» — число больше 0");
+        g.lotId = lotId; g.lotMatch = match; g.perUnit = num(per); g.unit = formUnit;
+        applyGameBinding(g);
+        saveCfg();
+        lotState = {};
+        syncLots();
+        processQueue();
+        toast("Привязка сохранена");
+        tab = "rbx"; view = "main"; editId = null;
+        render();
+    });
+    window.vrGameLot = safe(function (id) {
+        var g = gameById(id);
+        if (!g) return render();
+        var r = createLot(g);
+        toast(r.error ? "Лот не создан: " + r.error : "Создан лот " + r.id + (r.titled ? "" : ". Поменяйте его название вручную"));
+        render();
+    });
+    window.vrLotSave = safe(function () {
+        var tpl = gs("rb_tpl").trim(), price = gs("rb_price").trim();
+        if (tpl && !/^\d+$/.test(tpl)) return toast("ID лота-образца — только цифры");
+        if (price && !/^\d+([.,]\d+)?$/.test(price)) return toast("Цена — число");
+        var title = gs("rb_title").trim(), en = gs("rb_title_en").trim();
+        if (!title) return toast("Укажите название лота");
+        C.lotTpl = tpl; C.lotPrice = num(price); C.lotTitle = title; C.lotTitleEn = en || title; C.autoLot = on("rb_autolot");
+        if (C.autoLot && !C.lotTpl) { C.autoLot = false; saveCfg(); render(); return toast("Без лота-образца автодобавление не включить"); }
+        saveCfg();
+        toast("Сохранено");
+        render();
+    });
 
     // ---------------------------------------------------------------- кнопки
     window.vrTab = safe(function (t) { tab = t; view = "main"; editId = null; render(); });
@@ -1230,7 +1626,9 @@
         render();
     });
     window.vrExport = safe(function () {
-        fpt.ui.setState("io", packJson(JSON.stringify(C)));
+        var copy = JSON.parse(JSON.stringify(C));
+        copy.roblox.cookie = "";   // куку в экспорт не кладём
+        fpt.ui.setState("io", packJson(JSON.stringify(copy)));
         toast("Конфигурация в поле — скопируйте её");
         render();
     });
@@ -1239,6 +1637,7 @@
         if (!data || typeof data !== "object" || Array.isArray(data)) return toast("Не получилось прочитать JSON");
         if (!Array.isArray(data.servers) && !data.tpl) return toast("Это не похоже на конфигурацию VIP Rent");
         var next = normCfg(data);
+        if (!next.roblox.cookie) next.roblox = C.roblox;   // вход в Roblox при импорте сохраняется
         // сервер с активной арендой нельзя потерять при импорте
         R.forEach(function (r) {
             if (!next.servers.some(function (s) { return s.id === r.serverId; })) {

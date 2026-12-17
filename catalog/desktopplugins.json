@@ -1,7 +1,7 @@
 [
   {
     "name": "VIP Rent",
-    "description": "Аренда VIP-приваток: выдача ссылки после оплаты, таймеры и напоминания, автопродление, очередь или автовозврат, авто-вкл/выкл лотов, команды в чате, бонус за отзыв, чёрный список и статистика.",
+    "description": "Аренда VIP-приваток Roblox: вход по куке и автопоиск приваток, игры по ID, автодобавление лотов, выдача ссылки после оплаты, таймеры и напоминания, автопродление, очередь или автовозврат, авто-вкл/выкл лотов, команды в чате, бонус за отзыв, чёрный список и статистика.",
     "imageUrl": "https://raw.githubusercontent.com/kaykayden229-ui/funpaytools-viprent/refs/heads/main/catalog/plugins_assets/viprent_banner.png",
     "pluginUrl": "https://raw.githubusercontent.com/kaykayden229-ui/funpaytools-viprent/refs/heads/main/catalog/plugins_assets/viprent.js"
   }
